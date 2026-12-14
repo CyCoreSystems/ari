@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rotisserie/eris"
@@ -70,7 +71,7 @@ func ConnectWithContext(ctx context.Context, opts *Options) (ari.Client, error) 
 		return c, err
 	}
 
-	c.node = info.SystemInfo.EntityID
+	c.node.Store(info.SystemInfo.EntityID)
 
 	return c, err
 }
@@ -89,7 +90,7 @@ func Connect(opts *Options) (ari.Client, error) {
 		return c, err
 	}
 
-	c.node = info.SystemInfo.EntityID
+	c.node.Store(info.SystemInfo.EntityID)
 
 	return c, err
 }
@@ -163,7 +164,9 @@ func New(opts *Options) *Client {
 type Client struct {
 	appName string
 
-	node string
+	// node is the Asterisk entity ID stamped onto keys (atomic: written by the
+	// listener and by Connect while callers read it through stamp).
+	node atomic.Value
 
 	// opts are the configuration options for the client
 	Options *Options
@@ -171,8 +174,10 @@ type Client struct {
 	// WSConfig describes the configuration for the websocket connection to Asterisk, from which events will be received.
 	WSConfig *websocket.Config
 
-	// connected is a flag indicating whether the Client is connected to Asterisk
-	connected bool
+	// connected is a flag indicating whether the Client is connected to
+	// Asterisk; atomic because Close and the listener goroutine both write it
+	// while Connected reads it (#194).
+	connected atomic.Bool
 
 	// Bus the event bus for the Client
 	bus ari.Bus
@@ -180,7 +185,8 @@ type Client struct {
 	// httpClient is the reusable HTTP client on which commands to Asterisk are sent
 	httpClient *http.Client
 
-	cancel context.CancelFunc
+	cancelMu sync.Mutex
+	cancel   context.CancelFunc
 }
 
 // ApplicationName returns the client's ARI Application name
@@ -188,20 +194,30 @@ func (c *Client) ApplicationName() string {
 	return c.appName
 }
 
+// nodeID returns the Asterisk entity ID stamped onto keys, empty when the
+// client has not reached an Asterisk yet.
+func (c *Client) nodeID() string {
+	node, _ := c.node.Load().(string)
+	return node
+}
+
 // Connected indicates whether the websocket is connected
 func (c *Client) Connected() bool {
-	return c.connected
+	return c.connected.Load()
 }
 
 // Close shuts down the ARI client
 func (c *Client) Close() {
 	c.Bus().Close()
 
-	if c.cancel != nil {
-		c.cancel()
+	c.cancelMu.Lock()
+	cancel := c.cancel
+	c.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 
-	c.connected = false
+	c.connected.Store(false)
 }
 
 // Application returns the ARI Application accessors for this client
@@ -297,9 +313,11 @@ func (c *Client) createWSConfig() (err error) {
 // Providing a Context allows the caller to control the lifetime of the connection.
 func (c *Client) ConnectWithContext(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
+	c.cancelMu.Lock()
 	c.cancel = cancel
+	c.cancelMu.Unlock()
 
-	if c.connected {
+	if c.connected.Load() {
 		cancel()
 		return eris.New("already connected")
 	}
@@ -379,12 +397,15 @@ func (c *Client) listen(ctx context.Context, wg *sync.WaitGroup) {
 			continue
 		}
 
-		if c.node != "" && c.node != info.SystemInfo.EntityID {
-			c.node = info.SystemInfo.EntityID
+		// Stamp the node the connection actually reached. The old guard
+		// (c.node != "") meant a client that never had a node set never got
+		// one from the listener either (#194).
+		if id := info.SystemInfo.EntityID; id != "" && c.node.Load() != id {
+			c.node.Store(id)
 		}
 
 		// We are connected
-		c.connected = true
+		c.connected.Store(true)
 
 		// Signal that we are connected (the first time only)
 		if wg != nil {
@@ -397,13 +418,13 @@ func (c *Client) listen(ctx context.Context, wg *sync.WaitGroup) {
 		case err = <-c.wsRead(ws):
 			c.Options.Logger.Error("read failure on websocket", "error", err)
 
-			c.connected = false
+			c.connected.Store(false)
 
 			time.Sleep(10 * time.Millisecond)
 		}
 
 		// Make sure our websocket connection is closed before looping
-		c.connected = false
+		c.connected.Store(false)
 
 		err = ws.Close()
 		if err != nil {
@@ -450,7 +471,9 @@ func (c *Client) stamp(key *ari.Key) *ari.Key {
 
 	ret := *key
 	ret.App = c.appName
-	ret.Node = c.node
+	if node, ok := c.node.Load().(string); ok {
+		ret.Node = node
+	}
 
 	return &ret
 }

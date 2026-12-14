@@ -24,7 +24,7 @@ func (m *Mailbox) List(filter *ari.Key) (mx []*ari.Key, err error) {
 	}{}
 
 	if filter == nil {
-		filter = ari.NodeKey(m.client.node, m.client.ApplicationName())
+		filter = ari.NodeKey(m.client.nodeID(), m.client.ApplicationName())
 	}
 
 	err = m.client.get("/mailboxes", &mailboxes)

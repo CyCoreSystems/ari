@@ -19,7 +19,7 @@ func (m *Modules) Get(key *ari.Key) *ari.ModuleHandle {
 // List lists the modules and returns lists of handles
 func (m *Modules) List(filter *ari.Key) (ret []*ari.Key, err error) {
 	if filter == nil {
-		filter = ari.NodeKey(m.client.appName, m.client.node)
+		filter = ari.NodeKey(m.client.appName, m.client.nodeID())
 	}
 
 	modules := []struct {
