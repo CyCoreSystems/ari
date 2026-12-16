@@ -2,6 +2,7 @@ package native
 
 import (
 	"errors"
+	"net/url"
 
 	"github.com/CyCoreSystems/ari/v6"
 )
@@ -45,7 +46,7 @@ func (sr *StoredRecording) Data(key *ari.Key) (*ari.StoredRecordingData, error) 
 	}
 
 	data := new(ari.StoredRecordingData)
-	if err := sr.client.get("/recordings/stored/"+key.ID, data); err != nil {
+	if err := sr.client.get("/recordings/stored/"+url.PathEscape(key.ID), data); err != nil {
 		return nil, dataGetError(err, "storedRecording", "%v", key.ID)
 	}
 
@@ -82,11 +83,11 @@ func (sr *StoredRecording) StageCopy(key *ari.Key, dest string) (*ari.StoredReco
 	destKey := sr.client.stamp(ari.NewKey(ari.StoredRecordingKey, dest))
 
 	return ari.NewStoredRecordingHandle(destKey, sr, func(h *ari.StoredRecordingHandle) error {
-		return sr.client.post("/recordings/stored/"+key.ID+"/copy", &resp, &req)
+		return sr.client.post("/recordings/stored/"+url.PathEscape(key.ID)+"/copy", &resp, &req)
 	}), nil
 }
 
 // Delete deletes the stored recording
 func (sr *StoredRecording) Delete(key *ari.Key) error {
-	return sr.client.del("/recordings/stored/"+key.ID, nil, "")
+	return sr.client.del("/recordings/stored/"+url.PathEscape(key.ID), nil, "")
 }
