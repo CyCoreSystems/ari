@@ -53,6 +53,12 @@ type Options struct {
 	// HTTPClient sends ARI REST requests. When nil, a client using the package
 	// RequestTimeout is created.
 	HTTPClient *http.Client
+
+	// FailFast makes Connect and the package-level ConnectWithContext return
+	// the first connection error instead of retrying in a loop forever (#176).
+	// The zero value keeps the reconnect behaviour: the listener keeps trying
+	// while the context stays alive.
+	FailFast bool
 }
 
 // ConnectWithContext creates and connects a new Client to Asterisk ARI.
@@ -181,6 +187,11 @@ type Client struct {
 	httpClient *http.Client
 
 	cancel context.CancelFunc
+
+	// connectErr is the first connection error, written by the listener
+	// before it releases the WaitGroup in ConnectWithContext (whose Wait
+	// makes the write visible to the caller), read only when FailFast is set.
+	connectErr error
 }
 
 // ApplicationName returns the client's ARI Application name
@@ -334,6 +345,11 @@ func (c *Client) ConnectWithContext(ctx context.Context) error {
 
 	wg.Wait()
 
+	if c.Options.FailFast && c.connectErr != nil {
+		cancel()
+		return c.connectErr
+	}
+
 	return nil
 }
 
@@ -365,6 +381,13 @@ func (c *Client) listen(ctx context.Context, wg *sync.WaitGroup) {
 		ws, err := websocket.DialConfig(c.WSConfig)
 		if err != nil {
 			c.Options.Logger.Error("failed to connect to Asterisk", "error", err)
+			if c.Options.FailFast {
+				c.connectErr = eris.Wrap(err, "failed to connect to Asterisk")
+				if wg != nil {
+					signalUp.Do(wg.Done)
+				}
+				return
+			}
 			time.Sleep(time.Second)
 
 			continue
@@ -373,6 +396,13 @@ func (c *Client) listen(ctx context.Context, wg *sync.WaitGroup) {
 		info, err := c.Asterisk().Info(nil)
 		if err != nil {
 			c.Options.Logger.Error("failed to get info from Asterisk", "error", err)
+			if c.Options.FailFast {
+				c.connectErr = eris.Wrap(err, "failed to get info from Asterisk")
+				if wg != nil {
+					signalUp.Do(wg.Done)
+				}
+				return
+			}
 
 			time.Sleep(time.Second)
 
