@@ -61,38 +61,22 @@ type Options struct {
 func ConnectWithContext(ctx context.Context, opts *Options) (ari.Client, error) {
 	c := New(opts)
 
-	err := c.ConnectWithContext(ctx)
-	if err != nil {
+	if err := c.ConnectWithContext(ctx); err != nil {
 		return c, err
 	}
 
-	info, err := c.Asterisk().Info(nil)
-	if err != nil {
-		return c, err
-	}
-
-	c.node.Store(info.SystemInfo.EntityID)
-
-	return c, err
+	return c, nil
 }
 
 // Connect creates and connects a new Client to Asterisk ARI.
 func Connect(opts *Options) (ari.Client, error) {
 	c := New(opts)
 
-	err := c.Connect()
-	if err != nil {
+	if err := c.Connect(); err != nil {
 		return c, err
 	}
 
-	info, err := c.Asterisk().Info(nil)
-	if err != nil {
-		return c, err
-	}
-
-	c.node.Store(info.SystemInfo.EntityID)
-
-	return c, err
+	return c, nil
 }
 
 // New creates a new ari.Client.  This function should not be used directly unless you need finer control.
@@ -164,9 +148,10 @@ func New(opts *Options) *Client {
 type Client struct {
 	appName string
 
-	// node is the Asterisk entity ID stamped onto keys (atomic: written by the
-	// listener and by Connect while callers read it through stamp).
-	node atomic.Value
+	// node is the Asterisk entity ID stamped onto keys. It is set once by the
+	// listener before it signals that the client is connected; reads happen
+	// after that, so a plain field is enough (no atomic indirection).
+	node string
 
 	// opts are the configuration options for the client
 	Options *Options
@@ -192,13 +177,6 @@ type Client struct {
 // ApplicationName returns the client's ARI Application name
 func (c *Client) ApplicationName() string {
 	return c.appName
-}
-
-// nodeID returns the Asterisk entity ID stamped onto keys, empty when the
-// client has not reached an Asterisk yet.
-func (c *Client) nodeID() string {
-	node, _ := c.node.Load().(string)
-	return node
 }
 
 // Connected indicates whether the websocket is connected
@@ -368,6 +346,7 @@ func (c *Client) SetLogger(logger *slog.Logger) {
 
 func (c *Client) listen(ctx context.Context, wg *sync.WaitGroup) {
 	var signalUp sync.Once
+	var nodeSet sync.Once
 
 	for {
 		// Exit if our context has been closed
@@ -397,12 +376,11 @@ func (c *Client) listen(ctx context.Context, wg *sync.WaitGroup) {
 			continue
 		}
 
-		// Stamp the node the connection actually reached. The old guard
-		// (c.node != "") meant a client that never had a node set never got
-		// one from the listener either (#194).
-		if id := info.SystemInfo.EntityID; id != "" && c.node.Load() != id {
-			c.node.Store(id)
-		}
+		// Record the entity ID before signalling readiness. It is written once:
+		// updating it on reconnect would race with readers of c.node, and a node
+		// changing within a client's lifetime is not worth an atomic read on
+		// every key (#194 review).
+		nodeSet.Do(func() { c.node = info.SystemInfo.EntityID })
 
 		// We are connected
 		c.connected.Store(true)
@@ -471,9 +449,7 @@ func (c *Client) stamp(key *ari.Key) *ari.Key {
 
 	ret := *key
 	ret.App = c.appName
-	if node, ok := c.node.Load().(string); ok {
-		ret.Node = node
-	}
+	ret.Node = c.node
 
 	return &ret
 }

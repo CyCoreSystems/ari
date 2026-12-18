@@ -24,7 +24,7 @@ func (e *Endpoint) List(filter *ari.Key) (ex []*ari.Key, err error) {
 	}{}
 
 	if filter == nil {
-		filter = ari.NodeKey(e.client.ApplicationName(), e.client.nodeID())
+		filter = ari.NodeKey(e.client.ApplicationName(), e.client.node)
 	}
 
 	if err = e.client.get("/endpoints", &endpoints); err != nil {
@@ -50,7 +50,7 @@ func (e *Endpoint) ListByTech(tech string, filter *ari.Key) (ex []*ari.Key, err 
 	}{}
 
 	if filter == nil {
-		filter = ari.NodeKey(e.client.ApplicationName(), e.client.nodeID())
+		filter = ari.NodeKey(e.client.ApplicationName(), e.client.node)
 	}
 
 	if err = e.client.get("/endpoints/"+tech, &endpoints); err != nil {

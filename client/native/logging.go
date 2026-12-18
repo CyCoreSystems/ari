@@ -69,13 +69,13 @@ func (l *Logging) List(filter *ari.Key) ([]*ari.Key, error) {
 	}
 
 	if filter == nil {
-		filter = ari.NodeKey(l.client.ApplicationName(), l.client.nodeID())
+		filter = ari.NodeKey(l.client.ApplicationName(), l.client.node)
 	}
 
 	var ret []*ari.Key
 
 	for _, i := range ld {
-		k := ari.NewKey(ari.LoggingKey, i.Name, ari.WithApp(l.client.ApplicationName()), ari.WithNode(l.client.nodeID()))
+		k := ari.NewKey(ari.LoggingKey, i.Name, ari.WithApp(l.client.ApplicationName()), ari.WithNode(l.client.node))
 		if filter.Match(k) {
 			ret = append(ret, k)
 		}
