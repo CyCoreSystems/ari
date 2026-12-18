@@ -53,6 +53,13 @@ type Options struct {
 	// HTTPClient sends ARI REST requests. When nil, a client using the package
 	// RequestTimeout is created.
 	HTTPClient *http.Client
+
+	// MaxFailedAttempts bounds how many consecutive connection attempts may
+	// fail before ConnectWithContext gives up and returns the last error (#176).
+	// Zero (the default) keeps the reconnect behaviour: the listener keeps
+	// trying while the context stays alive. The limit applies until the first
+	// successful connection; after that, reconnects retry as before.
+	MaxFailedAttempts int
 }
 
 // ConnectWithContext creates and connects a new Client to Asterisk ARI.
@@ -181,6 +188,11 @@ type Client struct {
 	httpClient *http.Client
 
 	cancel context.CancelFunc
+
+	// connectErr is the first connection error, written by the listener
+	// before it releases the WaitGroup in ConnectWithContext (whose Wait
+	// makes the write visible to the caller), read only when FailFast is set.
+	connectErr error
 }
 
 // ApplicationName returns the client's ARI Application name
@@ -330,9 +342,15 @@ func (c *Client) ConnectWithContext(ctx context.Context) error {
 
 	wg.Add(1)
 
+	c.connectErr = nil
 	go c.listen(ctx, wg)
 
 	wg.Wait()
+
+	if c.connectErr != nil {
+		cancel()
+		return c.connectErr
+	}
 
 	return nil
 }
@@ -350,6 +368,7 @@ func (c *Client) SetLogger(logger *slog.Logger) {
 
 func (c *Client) listen(ctx context.Context, wg *sync.WaitGroup) {
 	var signalUp sync.Once
+	failedAttempts := 0
 
 	for {
 		// Exit if our context has been closed
@@ -365,6 +384,14 @@ func (c *Client) listen(ctx context.Context, wg *sync.WaitGroup) {
 		ws, err := websocket.DialConfig(c.WSConfig)
 		if err != nil {
 			c.Options.Logger.Error("failed to connect to Asterisk", "error", err)
+			failedAttempts++
+			if c.Options.MaxFailedAttempts > 0 && failedAttempts >= c.Options.MaxFailedAttempts {
+				c.connectErr = eris.Wrap(err, "failed to connect to Asterisk")
+				if wg != nil {
+					signalUp.Do(wg.Done)
+				}
+				return
+			}
 			time.Sleep(time.Second)
 
 			continue
@@ -373,12 +400,23 @@ func (c *Client) listen(ctx context.Context, wg *sync.WaitGroup) {
 		info, err := c.Asterisk().Info(nil)
 		if err != nil {
 			c.Options.Logger.Error("failed to get info from Asterisk", "error", err)
+			_ = ws.Close()
+			failedAttempts++
+			if c.Options.MaxFailedAttempts > 0 && failedAttempts >= c.Options.MaxFailedAttempts {
+				c.connectErr = eris.Wrap(err, "failed to get info from Asterisk")
+				if wg != nil {
+					signalUp.Do(wg.Done)
+				}
+				return
+			}
 
 			time.Sleep(time.Second)
 
 			continue
 		}
 
+		// The limit covers the initial connection only; later reconnects retry forever.
+		failedAttempts = 0
 		if c.node != "" && c.node != info.SystemInfo.EntityID {
 			c.node = info.SystemInfo.EntityID
 		}
