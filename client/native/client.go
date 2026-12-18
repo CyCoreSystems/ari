@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rotisserie/eris"
@@ -60,38 +61,22 @@ type Options struct {
 func ConnectWithContext(ctx context.Context, opts *Options) (ari.Client, error) {
 	c := New(opts)
 
-	err := c.ConnectWithContext(ctx)
-	if err != nil {
+	if err := c.ConnectWithContext(ctx); err != nil {
 		return c, err
 	}
 
-	info, err := c.Asterisk().Info(nil)
-	if err != nil {
-		return c, err
-	}
-
-	c.node = info.SystemInfo.EntityID
-
-	return c, err
+	return c, nil
 }
 
 // Connect creates and connects a new Client to Asterisk ARI.
 func Connect(opts *Options) (ari.Client, error) {
 	c := New(opts)
 
-	err := c.Connect()
-	if err != nil {
+	if err := c.Connect(); err != nil {
 		return c, err
 	}
 
-	info, err := c.Asterisk().Info(nil)
-	if err != nil {
-		return c, err
-	}
-
-	c.node = info.SystemInfo.EntityID
-
-	return c, err
+	return c, nil
 }
 
 // New creates a new ari.Client.  This function should not be used directly unless you need finer control.
@@ -163,6 +148,9 @@ func New(opts *Options) *Client {
 type Client struct {
 	appName string
 
+	// node is the Asterisk entity ID stamped onto keys. It is set once by the
+	// listener before it signals that the client is connected; reads happen
+	// after that, so a plain field is enough (no atomic indirection).
 	node string
 
 	// opts are the configuration options for the client
@@ -171,8 +159,10 @@ type Client struct {
 	// WSConfig describes the configuration for the websocket connection to Asterisk, from which events will be received.
 	WSConfig *websocket.Config
 
-	// connected is a flag indicating whether the Client is connected to Asterisk
-	connected bool
+	// connected is a flag indicating whether the Client is connected to
+	// Asterisk; atomic because Close and the listener goroutine both write it
+	// while Connected reads it (#194).
+	connected atomic.Bool
 
 	// Bus the event bus for the Client
 	bus ari.Bus
@@ -180,7 +170,8 @@ type Client struct {
 	// httpClient is the reusable HTTP client on which commands to Asterisk are sent
 	httpClient *http.Client
 
-	cancel context.CancelFunc
+	cancelMu sync.Mutex
+	cancel   context.CancelFunc
 }
 
 // ApplicationName returns the client's ARI Application name
@@ -190,18 +181,21 @@ func (c *Client) ApplicationName() string {
 
 // Connected indicates whether the websocket is connected
 func (c *Client) Connected() bool {
-	return c.connected
+	return c.connected.Load()
 }
 
 // Close shuts down the ARI client
 func (c *Client) Close() {
 	c.Bus().Close()
 
-	if c.cancel != nil {
-		c.cancel()
+	c.cancelMu.Lock()
+	cancel := c.cancel
+	c.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 
-	c.connected = false
+	c.connected.Store(false)
 }
 
 // Application returns the ARI Application accessors for this client
@@ -297,9 +291,11 @@ func (c *Client) createWSConfig() (err error) {
 // Providing a Context allows the caller to control the lifetime of the connection.
 func (c *Client) ConnectWithContext(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
+	c.cancelMu.Lock()
 	c.cancel = cancel
+	c.cancelMu.Unlock()
 
-	if c.connected {
+	if c.connected.Load() {
 		cancel()
 		return eris.New("already connected")
 	}
@@ -350,6 +346,7 @@ func (c *Client) SetLogger(logger *slog.Logger) {
 
 func (c *Client) listen(ctx context.Context, wg *sync.WaitGroup) {
 	var signalUp sync.Once
+	var nodeSet sync.Once
 
 	for {
 		// Exit if our context has been closed
@@ -379,12 +376,14 @@ func (c *Client) listen(ctx context.Context, wg *sync.WaitGroup) {
 			continue
 		}
 
-		if c.node != "" && c.node != info.SystemInfo.EntityID {
-			c.node = info.SystemInfo.EntityID
-		}
+		// Record the entity ID before signalling readiness. It is written once:
+		// updating it on reconnect would race with readers of c.node, and a node
+		// changing within a client's lifetime is not worth an atomic read on
+		// every key (#194 review).
+		nodeSet.Do(func() { c.node = info.SystemInfo.EntityID })
 
 		// We are connected
-		c.connected = true
+		c.connected.Store(true)
 
 		// Signal that we are connected (the first time only)
 		if wg != nil {
@@ -397,13 +396,13 @@ func (c *Client) listen(ctx context.Context, wg *sync.WaitGroup) {
 		case err = <-c.wsRead(ws):
 			c.Options.Logger.Error("read failure on websocket", "error", err)
 
-			c.connected = false
+			c.connected.Store(false)
 
 			time.Sleep(10 * time.Millisecond)
 		}
 
 		// Make sure our websocket connection is closed before looping
-		c.connected = false
+		c.connected.Store(false)
 
 		err = ws.Close()
 		if err != nil {

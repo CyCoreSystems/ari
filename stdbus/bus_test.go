@@ -174,3 +174,46 @@ L:
 		t.Errorf("Expected 1 event to be sent, got %v", eventCount)
 	}
 }
+
+// TestCloseClosesEverySubscription covers #194: Close cancelled a subscription
+// and Cancel removed it from the slice being ranged over, so with three or
+// more subscribers the last one was skipped and its channel never closed.
+func TestCloseClosesEverySubscription(t *testing.T) {
+	b := New()
+
+	subs := make([]*subscription, 3)
+	for i := range subs {
+		subs[i] = b.Subscribe(nil, ari.Events.All).(*subscription)
+	}
+
+	b.Close()
+
+	for i, s := range subs {
+		select {
+		case _, ok := <-s.C:
+			if ok {
+				t.Errorf("subscription %d: channel delivered an event after Close", i)
+			}
+		default:
+			t.Errorf("subscription %d: channel is still open after Close", i)
+		}
+	}
+}
+
+// TestSubscribeOnClosedBus hands out a closed subscription instead of one whose
+// channel is never closed.
+func TestSubscribeOnClosedBus(t *testing.T) {
+	b := New()
+	b.Close()
+
+	sub := b.Subscribe(nil, ari.Events.All)
+
+	select {
+	case _, ok := <-sub.Events():
+		if ok {
+			t.Error("subscription on a closed bus delivered an event")
+		}
+	default:
+		t.Error("subscription on a closed bus has an open channel")
+	}
+}

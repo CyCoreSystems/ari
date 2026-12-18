@@ -32,13 +32,20 @@ func New() ari.Bus {
 
 // Close closes out all subscriptions in the bus.
 func (b *bus) Close() {
+	b.rwMux.Lock()
 	if b.closed {
+		b.rwMux.Unlock()
 		return
 	}
-
 	b.closed = true
+	// Take the subscriptions off the bus under the lock and cancel them from
+	// the copy: Cancel removes the subscription from b.subs, which would move
+	// another entry into the one the range loop already visited (#194).
+	subs := b.subs
+	b.subs = nil
+	b.rwMux.Unlock()
 
-	for _, s := range b.subs {
+	for _, s := range subs {
 		s.Cancel()
 	}
 }
@@ -87,6 +94,13 @@ func (b *bus) Subscribe(key *ari.Key, eTypes ...string) ari.Subscription {
 // add appends a new subscription to the bus
 func (b *bus) add(s *subscription) {
 	b.rwMux.Lock()
+	if b.closed {
+		b.rwMux.Unlock()
+		// The bus is closed, so hand the subscriber a closed channel like the
+		// ones Close closes, instead of one that is never closed.
+		s.Cancel()
+		return
+	}
 	b.subs = append(b.subs, s)
 	b.rwMux.Unlock()
 }
